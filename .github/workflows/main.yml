@@ -136,18 +136,55 @@ jobs:
                   s = s[:m.start()] + body[:pos] + CHECK + body[pos:] + s[m.end():]
               return s
 
+          def rej_blocks(path):
+              """Blok baris '+' dari file .rej, sesuai urutan."""
+              blocks, cur = [], []
+              for line in open(path + ".rej", errors="surrogateescape").read().split("\n")[2:]:
+                  if line.startswith("+"):
+                      cur.append(line[1:] + "\n")
+                  elif cur:
+                      blocks.append("".join(cur))
+                      cur = []
+              return blocks
+
+          def place(path, anchors):
+              """Sisipkan tiap blok yang ditolak tepat setelah anchor-nya."""
+              def fn(s):
+                  blocks = rej_blocks(path)
+                  if len(blocks) != len(anchors):
+                      die("isi reject %s berubah" % path)
+                  for anchor, block in zip(anchors, blocks):
+                      if s.count(anchor) != 1:
+                          die("anchor di %s: %r" % (path, anchor))
+                      s = s.replace(anchor, anchor + block)
+                  return s
+              return fn
+
           handlers = {
               "include/linux/mount.h": mount_h,
               "include/linux/sched.h": sched_h,
               "fs/readdir.c": readdir_c,
+              "fs/namespace.c": place("fs/namespace.c", [
+                  "#include <linux/sched/task.h>\n",
+                  '#include "internal.h"\n',
+                  "copy_flags |= CL_SHARED_TO_SLAVE | CL_UNPRIVILEGED;\n",
+              ]),
+              "fs/proc/task_mmu.c": place("fs/proc/task_mmu.c", [
+                  "#include <linux/mm_inline.h>\n",
+              ]),
               # hunk ini hanya fitur opsional, aman dilewati
               "fs/overlayfs/readdir.c": None,
-              "fs/notify/fdinfo.c": None,
           }
 
           rejects = sorted(os.path.relpath(os.path.join(d, f))[:-4]
                            for d, _, files in os.walk(".") for f in files if f.endswith(".rej"))
           unknown = [r for r in rejects if r not in handlers]
+
+          # fdinfo.c yang ter-patch sebagian tidak konsisten, kembalikan ke aslinya
+          if os.system("git checkout -- fs/notify/fdinfo.c"):
+              die("git checkout fdinfo.c")
+          rejects = [r for r in rejects if r != "fs/notify/fdinfo.c"]
+          unknown = [r for r in unknown if r != "fs/notify/fdinfo.c"]
 
           for r in rejects:
               fn = handlers.get(r)
@@ -212,6 +249,10 @@ jobs:
           CONFIG_KSU=y
           CONFIG_KSU_SUSFS=y
           # CONFIG_KSU_SUSFS_SUS_OVERLAYFS is not set
+          # CONFIG_UH is not set
+          # CONFIG_RKP is not set
+          # CONFIG_KDP is not set
+          # CONFIG_KDP_NS is not set
           EOF
 
           mkdir -p out
@@ -220,6 +261,7 @@ jobs:
             CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
 
           grep -E 'CONFIG_KSU' out/.config
+          if grep -q '^CONFIG_KDP_NS=y' out/.config; then echo "KDP_NS masih aktif"; exit 1; fi
           grep -q '^CONFIG_KSU_SUSFS=y' out/.config || { echo "SUSFS tidak aktif"; exit 1; }
 
       - name: Compile
