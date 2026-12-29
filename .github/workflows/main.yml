@@ -1,0 +1,150 @@
+name: Build z3s KSU-Next + SUSFS
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: Branch LineageOS
+        default: lineage-20
+      ksu_ref:
+        description: Commit KernelSU-Next legacy (3.4.0-legacy)
+        default: e5f5ec99
+      defconfig:
+        description: Daftar config dipisah spasi (kosong = deteksi otomatis)
+        default: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    env:
+      ARCH: arm64
+    steps:
+      - name: Dependensi
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison flex libssl-dev libelf-dev cpio zip \
+            python3 python-is-python3 device-tree-compiler \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+
+      - name: Toolchain Clang r416183b
+        run: |
+          mkdir clang
+          curl -fL https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android12-release/clang-r416183b.tar.gz | tar -xz -C clang
+          echo "$PWD/clang/bin" >> "$GITHUB_PATH"
+
+      - name: Clone source
+        run: |
+          git clone --depth=1 -b "${{ inputs.branch }}" https://github.com/LineageOS/android_kernel_samsung_universal9830 kernel
+          git clone --depth=1 -b "${{ inputs.branch }}" https://github.com/Rocky7842/android_device_samsung_universal9830-common common
+          git clone --depth=1 -b "${{ inputs.branch }}" https://github.com/LineageOS/android_device_samsung_z3s z3s
+          git clone --depth=1 -b kernel-4.19 https://gitlab.com/simonpunk/susfs4ksu.git susfs
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3 ak3
+
+      - name: KernelSU-Next legacy
+        working-directory: kernel
+        run: |
+          curl -LSsf https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh | bash -s "${{ inputs.ksu_ref }}"
+          git -C KernelSU-Next log -1 --oneline
+
+      - name: Patch SUSFS
+        working-directory: kernel
+        run: |
+          P=../susfs/kernel_patches
+          cp $P/fs/*.c fs/
+          cp $P/include/linux/*.h include/linux/
+          curl -fLo ksu-susfs.patch https://raw.githubusercontent.com/xiaoleGun/KernelSU_Action/main/patches/susfs/10_enable_susfs_for_ksu-legacy.patch
+
+          fail=0
+          patch -d KernelSU-Next -p1 --no-backup-if-mismatch < ksu-susfs.patch || fail=1
+          patch -p1 --no-backup-if-mismatch < $P/50_add_susfs_in_kernel-4.19.patch || fail=1
+
+          if [ $fail = 1 ]; then
+            find . -name '*.rej' -print -exec cat {} \;
+            exit 1
+          fi
+
+      - name: Konfigurasi
+        working-directory: kernel
+        run: |
+          CONFIGS="${{ inputs.defconfig }}"
+          if [ -z "$CONFIGS" ]; then
+            CONFIGS=$(cat ../common/BoardConfig*.mk ../z3s/BoardConfig*.mk \
+              | grep -E '^\s*TARGET_KERNEL_CONFIG\s*[:+?]?=' \
+              | sed 's/^[^=]*=//' | tr '\n' ' ')
+          fi
+          echo "Config: $CONFIGS"
+
+          FILES=""
+          for c in $CONFIGS; do
+            f="arch/arm64/configs/$c"
+            if [ ! -f "$f" ]; then
+              echo "Tidak ada: $f"
+              ls arch/arm64/configs
+              exit 1
+            fi
+            FILES="$FILES $f"
+          done
+          [ -n "$FILES" ] || { ls arch/arm64/configs; exit 1; }
+
+          cat > ksu.config <<'EOF'
+          CONFIG_KPROBES=y
+          CONFIG_HAVE_KPROBES=y
+          CONFIG_KPROBE_EVENTS=y
+          CONFIG_OVERLAY_FS=y
+          CONFIG_KSU=y
+          CONFIG_KSU_SUSFS=y
+          EOF
+
+          mkdir -p out
+          scripts/kconfig/merge_config.sh -m -O out $FILES ksu.config
+          make O=out CC=clang LD=ld.lld CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
+
+          grep -E 'CONFIG_KSU' out/.config
+          grep -q '^CONFIG_KSU_SUSFS=y' out/.config || { echo "SUSFS tidak aktif"; exit 1; }
+
+      - name: Compile
+        working-directory: kernel
+        run: |
+          make -j"$(nproc)" O=out \
+            CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm \
+            OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
+            Image
+
+      - name: Susun AnyKernel3
+        run: |
+          rm -rf ak3/.git ak3/.github ak3/README.md
+          cp kernel/out/arch/arm64/boot/Image ak3/
+          cat > ak3/anykernel.sh <<'EOF'
+          ### AnyKernel3
+          properties() { '
+          kernel.string=z3s KernelSU-Next + SUSFS
+          do.devicecheck=1
+          do.modules=0
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=z3s
+          supported.versions=
+          supported.patchlevels=
+          '; }
+
+          BLOCK=/dev/block/by-name/boot;
+          IS_SLOT_DEVICE=0;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+
+          . tools/ak3-core.sh;
+
+          split_boot;
+          flash_boot;
+          EOF
+
+      - name: Upload zip flashable
+        uses: actions/upload-artifact@v4
+        with:
+          name: z3s-${{ inputs.branch }}-ksunext-susfs
+          path: ak3/*
