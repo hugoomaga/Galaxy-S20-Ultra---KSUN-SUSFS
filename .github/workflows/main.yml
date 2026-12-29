@@ -72,14 +72,114 @@ jobs:
           cp $P/include/linux/*.h include/linux/
           curl -fLo ksu-susfs.patch https://raw.githubusercontent.com/xiaoleGun/KernelSU_Action/main/patches/susfs/10_enable_susfs_for_ksu-legacy.patch
 
-          fail=0
-          patch -d KernelSU-Next -p1 --no-backup-if-mismatch < ksu-susfs.patch || fail=1
-          patch -p1 --no-backup-if-mismatch < $P/50_add_susfs_in_kernel-4.19.patch || fail=1
+          # hunk yang ditolak ditangani fixup.py di bawah
+          patch -d KernelSU-Next -p1 --forward --no-backup-if-mismatch < ksu-susfs.patch || true
+          patch -p1 --forward --no-backup-if-mismatch < $P/50_add_susfs_in_kernel-4.19.patch || true
 
-          if [ $fail = 1 ]; then
-            find . -name '*.rej' -print -exec cat {} \;
-            exit 1
-          fi
+          cat > ../fixup.py <<'PY'
+          import os, re, sys
+
+          def edit(path, fn):
+              s = open(path, errors="surrogateescape").read()
+              s = fn(s)
+              open(path, "w", errors="surrogateescape").write(s)
+
+          def die(msg):
+              sys.exit("::error::fixup gagal: " + msg)
+
+          def guard(body):
+              return "#ifdef CONFIG_KSU_SUSFS\n" + body + "#endif\n"
+
+          def mount_h(s):
+              if re.search(r"\bu64 susfs_mnt_id_backup\b", s):
+                  return s
+              m = re.search(r"struct vfsmount \{.*?(?=\n\}[^\n;]*;)", s, re.S)
+              if not m:
+                  die("struct vfsmount")
+              return s[:m.end()] + "\n" + guard("\tu64 susfs_mnt_id_backup;\n").rstrip("\n") + s[m.end():]
+
+          def sched_h(s):
+              add = "".join("\tu64 %s;\n" % f for f in ("susfs_task_state", "susfs_last_fake_mnt_id")
+                            if not re.search(r"\bu64 %s\b" % f, s))
+              if not add:
+                  return s
+              s, n = re.subn(r"^[ \t]*randomized_struct_fields_end",
+                             lambda m: guard(add) + m.group(0), s, count=1, flags=re.M)
+              if not n:
+                  die("randomized_struct_fields_end")
+              return s
+
+          CHECK = ("#ifdef CONFIG_KSU_SUSFS_SUS_PATH\n"
+                   "\tif (likely(current->susfs_task_state & TASK_STRUCT_NON_ROOT_USER_APP_PROC) && "
+                   "susfs_sus_ino_for_filldir64(ino)) {\n"
+                   "\t\treturn 0;\n"
+                   "\t}\n"
+                   "#endif\n")
+
+          def readdir_c(s):
+              targets = {
+                  "filldir": (r"^\tbuf->error = (verify_dirent_name|-EINVAL)", False),
+                  "filldir64": (r"^\tbuf->error = (verify_dirent_name|-EINVAL)", False),
+                  "compat_fillonedir": (r"if \(buf->result\)\s*return -EINVAL;\n", True),
+              }
+              for name, (anchor, after) in targets.items():
+                  m = re.search(r"^static int %s\(.*?^\}" % name, s, re.S | re.M)
+                  if not m:
+                      die("fungsi " + name)
+                  body = m.group(0)
+                  if "susfs_sus_ino_for_filldir64" in body:
+                      continue
+                  a = re.search(anchor, body, re.M)
+                  if not a:
+                      die("anchor di " + name)
+                  pos = a.end() if after else a.start()
+                  s = s[:m.start()] + body[:pos] + CHECK + body[pos:] + s[m.end():]
+              return s
+
+          handlers = {
+              "include/linux/mount.h": mount_h,
+              "include/linux/sched.h": sched_h,
+              "fs/readdir.c": readdir_c,
+              # hunk ini hanya fitur opsional, aman dilewati
+              "fs/overlayfs/readdir.c": None,
+              "fs/notify/fdinfo.c": None,
+          }
+
+          rejects = sorted(os.path.relpath(os.path.join(d, f))[:-4]
+                           for d, _, files in os.walk(".") for f in files if f.endswith(".rej"))
+          unknown = [r for r in rejects if r not in handlers]
+
+          for r in rejects:
+              fn = handlers.get(r)
+              if fn:
+                  edit(r, fn)
+                  print("diperbaiki:", r)
+              elif r in handlers:
+                  print("::warning::dilewati:", r)
+
+          if unknown:
+              die("reject belum ditangani: " + ", ".join(unknown))
+          PY
+          python3 ../fixup.py
+
+      - name: Kumpulkan file debug
+        if: failure()
+        run: |
+          [ -d kernel ] || exit 0
+          mkdir -p debug
+          cd kernel
+          find . -name '*.rej' | while read -r r; do
+            cp --parents "$r" ../debug/
+            cp --parents "${r%.rej}" ../debug/ || true
+          done
+
+      - name: Upload file debug
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug-rej
+          path: debug/
+          if-no-files-found: ignore
 
       - name: Konfigurasi
         working-directory: kernel
@@ -111,6 +211,7 @@ jobs:
           CONFIG_OVERLAY_FS=y
           CONFIG_KSU=y
           CONFIG_KSU_SUSFS=y
+          # CONFIG_KSU_SUSFS_SUS_OVERLAYFS is not set
           EOF
 
           mkdir -p out
