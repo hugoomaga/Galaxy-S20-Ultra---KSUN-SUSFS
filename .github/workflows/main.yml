@@ -6,6 +6,9 @@ on:
       branch:
         description: Branch LineageOS
         default: lineage-20
+      kernel_repo:
+        description: Repo kernel owner/nama (kosong = cari otomatis)
+        default: ""
       ksu_ref:
         description: Commit KernelSU-Next legacy (3.4.0-legacy)
         default: e5f5ec99
@@ -34,9 +37,24 @@ jobs:
 
       - name: Clone source
         run: |
-          git clone --depth=1 -b "${{ inputs.branch }}" https://github.com/LineageOS/android_kernel_samsung_universal9830 kernel
-          git clone --depth=1 -b "${{ inputs.branch }}" https://github.com/Rocky7842/android_device_samsung_universal9830-common common
-          git clone --depth=1 -b "${{ inputs.branch }}" https://github.com/LineageOS/android_device_samsung_z3s z3s
+          B="${{ inputs.branch }}"
+          REPO="${{ inputs.kernel_repo }}"
+          FOUND=""
+          for o in $REPO LineageOS/android_kernel_samsung_universal9830 fcuzzocrea/android_kernel_samsung_universal9830 Rocky7842/android_kernel_samsung_universal9830 ExtremeXT/android_kernel_samsung_universal9830; do
+            echo "== $o"
+            GIT_TERMINAL_PROMPT=0 git ls-remote --heads "https://github.com/$o" | sed 's#.*refs/heads/##' | tee heads.txt || true
+            if [ -z "$FOUND" ] && grep -qx "$B" heads.txt; then FOUND=$o; fi
+          done
+          if [ -z "$FOUND" ]; then
+            echo "::error::Branch $B tidak ditemukan. Lihat daftar branch di atas."
+            exit 1
+          fi
+          echo "Kernel: $FOUND ($B)"
+          git clone --depth=1 -b "$B" "https://github.com/$FOUND" kernel
+
+          export GIT_TERMINAL_PROMPT=0
+          git clone --depth=1 -b "$B" https://github.com/Rocky7842/android_device_samsung_universal9830-common common || echo "::warning::common $B tidak ada"
+          git clone --depth=1 -b "$B" https://github.com/LineageOS/android_device_samsung_z3s z3s || echo "::warning::tree z3s $B tidak ada"
           git clone --depth=1 -b kernel-4.19 https://gitlab.com/simonpunk/susfs4ksu.git susfs
           git clone --depth=1 https://github.com/osm0sis/AnyKernel3 ak3
 
