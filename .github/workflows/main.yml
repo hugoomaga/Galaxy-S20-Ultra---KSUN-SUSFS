@@ -244,6 +244,52 @@ jobs:
           sed -i "s/$old/$new/" "$f"
           grep -n -B8 -A4 'ssize_t r = strscpy' "$f"
 
+
+          # path_umount dipakai KernelSU-Next, tapi belum ada di kernel 4.19
+          python3 - <<'PY'
+          p = "fs/namespace.c"
+          s = open(p, errors="surrogateescape").read()
+          code = """static int can_umount(const struct path *path, int flags)
+          {
+          	struct mount *mnt = real_mount(path->mnt);
+
+          	if (flags & ~(MNT_FORCE | MNT_DETACH | MNT_EXPIRE | UMOUNT_NOFOLLOW))
+          		return -EINVAL;
+          	if (!may_mount())
+          		return -EPERM;
+          	if (path->dentry != path->mnt->mnt_root)
+          		return -EINVAL;
+          	if (!check_mnt(mnt))
+          		return -EINVAL;
+          	if (mnt->mnt.mnt_flags & MNT_LOCKED)
+          		return -EINVAL;
+          	if (flags & MNT_FORCE && !capable(CAP_SYS_ADMIN))
+          		return -EPERM;
+          	return 0;
+          }
+
+          int path_umount(struct path *path, int flags)
+          {
+          	struct mount *mnt = real_mount(path->mnt);
+          	int ret = can_umount(path, flags);
+
+          	if (!ret)
+          		ret = do_umount(mnt, flags);
+          	/* jangan pakai path_put(), itu menghapus mnt_expiry_mark */
+          	dput(path->dentry);
+          	mntput_no_expire(mnt);
+          	return ret;
+          }
+
+          """
+          if "int path_umount(" not in s:
+              anchor = "SYSCALL_DEFINE2(umount,"
+              if s.count(anchor) != 1:
+                  raise SystemExit("::error::anchor path_umount tidak ditemukan")
+              open(p, "w", errors="surrogateescape").write(s.replace(anchor, code + anchor))
+          PY
+          grep -n "int path_umount" fs/namespace.c
+
       - name: Konfigurasi
         working-directory: kernel
         run: |
