@@ -233,6 +233,17 @@ jobs:
           path: debug/
           if-no-files-found: ignore
 
+      - name: Perbaikan KernelSU-Next untuk kernel Samsung
+        working-directory: kernel
+        run: |
+          # strscpy_pad tidak ada di kernel ini: ganti dengan strscpy + memset
+          f=KernelSU-Next/kernel/compat/kernel_compat.h
+          old='return strscpy_pad(dest, src, count);'
+          new='{ ssize_t r = strscpy(dest, src, count); if (r >= 0 \&\& r < count) memset(dest + r + 1, 0, count - r - 1); return r; }'
+          grep -qF "$old" "$f" || { echo "::error::baris strscpy_pad tidak ditemukan"; exit 1; }
+          sed -i "s/$old/$new/" "$f"
+          grep -n -B8 -A4 'ssize_t r = strscpy' "$f"
+
       - name: Konfigurasi
         working-directory: kernel
         run: |
@@ -282,7 +293,7 @@ jobs:
       - name: Compile
         working-directory: kernel
         run: |
-          make -j"$(nproc)" O=out \
+          make -k -j"$(nproc)" O=out \
             CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm \
             OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
             CLANG_TRIPLE=aarch64-linux-gnu- \
