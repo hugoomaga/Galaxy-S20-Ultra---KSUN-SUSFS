@@ -35,6 +35,21 @@ jobs:
           curl -fL https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android12-release/clang-r416183b.tar.gz | tar -xz -C clang
           echo "$PWD/clang/bin" >> "$GITHUB_PATH"
 
+      - name: Siapkan binutils ARM
+        run: |
+          # clang mencari "as" di folder CROSS_COMPILE, jadi "as" di sana harus versi ARM
+          for pair in "tc64 aarch64-linux-gnu" "tc32 arm-linux-gnueabi"; do
+            set -- $pair
+            mkdir -p "$1"
+            for f in /usr/bin/$2-*; do
+              ln -sf "$f" "$1/$(basename "$f")"
+              ln -sf "$f" "$1/$(basename "$f" | sed "s/^$2-//")"
+            done
+            "$1/as" --version | head -n1
+          done
+          echo "CROSS64=$PWD/tc64/aarch64-linux-gnu-" >> "$GITHUB_ENV"
+          echo "CROSS32=$PWD/tc32/arm-linux-gnueabi-" >> "$GITHUB_ENV"
+
       - name: Clone source
         run: |
           B="${{ inputs.branch }}"
@@ -258,7 +273,7 @@ jobs:
           mkdir -p out
           scripts/kconfig/merge_config.sh -m -O out $FILES ksu.config
           make O=out CC=clang LD=ld.lld CLANG_TRIPLE=aarch64-linux-gnu- \
-            CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
+            CROSS_COMPILE="$CROSS64" olddefconfig
 
           grep -E 'CONFIG_KSU' out/.config
           if grep -q '^CONFIG_KDP_NS=y' out/.config; then echo "KDP_NS masih aktif"; exit 1; fi
@@ -271,9 +286,9 @@ jobs:
             CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm \
             OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
             CLANG_TRIPLE=aarch64-linux-gnu- \
-            CROSS_COMPILE=aarch64-linux-gnu- \
-            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
-            CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
+            CROSS_COMPILE="$CROSS64" \
+            CROSS_COMPILE_ARM32="$CROSS32" \
+            CROSS_COMPILE_COMPAT="$CROSS32" \
             Image
 
       - name: Susun AnyKernel3
